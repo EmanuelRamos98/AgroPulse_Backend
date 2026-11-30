@@ -2,6 +2,7 @@
 using AgroPulse.Abstractions.DTOs.Lost;
 using AgroPulse.Abstractions.DTOs.Weather;
 using AgroPulse.Abstractions.Interfaces;
+using Microsoft.Extensions.Caching.Memory;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -10,14 +11,68 @@ using System.Threading.Tasks;
 
 namespace AgroPulse.Core.Services
 {
-    public class AgroAnalyticsService(IFieldLotRepository _lotRepository, IWeatherService _weatherService, IRainRecordRepository _rainRepository) : IAgroAnalyticsService
+    public class AgroAnalyticsService(IFieldLotRepository _lotRepository, IWeatherService _weatherService, IRainRecordRepository _rainRepository, IMemoryCache _cache) : IAgroAnalyticsService
     {
+        private async Task<AgroForecastDto?> GetCachedForecastAsync(decimal latitude, decimal longitude)
+        {
+            string cachedKey = $"forecast_{Math.Round(latitude, 2)}_{Math.Round(longitude, 2)}";
+
+            if(_cache.TryGetValue(cachedKey, out AgroForecastDto? cachedForecast))
+            {
+                return cachedForecast;
+            }
+
+            var forecast = await _weatherService.GetAgroForecastAsync(latitude, longitude);
+            if (forecast != null) 
+            {
+                _cache.Set(cachedKey, forecast, TimeSpan.FromMinutes(20));
+            }
+            return forecast;
+        }
+
+        public async Task<IEnumerable<FieldLotDto>> GetAllLotsSummaryAsync(int userId)
+        {
+            var lots = await _lotRepository.GetAllByUserIdAsync(userId);
+            if(lots is null || !lots.Any()) return Enumerable.Empty<FieldLotDto>();
+
+            var today = DateOnly.FromDateTime(DateTime.Today);
+            var now = DateTime.Now;
+
+            var summaryTasks = lots.Select(async lot =>
+                {
+                    var forecast = await GetCachedForecastAsync(lot.Latitude, lot.Longitude);
+                    if (forecast is null) return lot;
+
+                    var upcomingHours = forecast.Hourly.Where(h => h.Time >= now.AddHours(-1)).ToList();
+                    var futureDaily = forecast.Daily.Where(d => d.Date >= today).Take(5).ToList();
+                    
+                    var currentHour = upcomingHours.FirstOrDefault();
+                    if (currentHour is not null)
+                    {
+                        lot.CurrentSprayingStatus = EvaluateSprayingHour(currentHour).Status;
+                    }
+
+                    var soilAndWater = EvaluateSoilAndWaterBalance(lot, upcomingHours, futureDaily);
+                    var alerts = GenerateAgroAlerts(lot, upcomingHours, soilAndWater);
+
+                    lot.ActiveAlertsCount = alerts.Count;
+                    lot.MaxAlertSeverity = alerts.Any(a => a.Severity == "Critical")
+                        ? "Critical"
+                        : alerts.Any() ? "Warning" : null;
+
+                    return lot;
+                }
+            );
+            return await Task.WhenAll(summaryTasks);
+        }
+
+
         public async Task<LotDashboardDto?> GetLotDashboardDtoAsync(int lotId, int userId)
         {
             var lot = await _lotRepository.GetByIdAsync(lotId, userId);
             if(lot is null) return null;
 
-            var forecast = await _weatherService.GetAgroForecastAsync(lot.Latitude, lot.Longitude);
+            var forecast = await GetCachedForecastAsync(lot.Latitude, lot.Longitude);
             if (forecast is null)
             {
                 return new LotDashboardDto { Lot = lot };
@@ -36,14 +91,14 @@ namespace AgroPulse.Core.Services
 
             var now = DateTime.Now;
             var upcomingHours = forecast.Hourly.Where(h => h.Time >= now.AddHours(-1)).ToList();
-            var futureDaily = forecast.Daily.Where(d => d.Date >= today).ToList();
+            var futureDaily = forecast.Daily.Where(d => d.Date >= today).Take(5).ToList(); 
             var currentHour = upcomingHours.FirstOrDefault() ?? forecast.Hourly.FirstOrDefault();
 
             //Calcular ventana de pulverizacion 48 horas
             var sprayingWindow = upcomingHours.Take(48).Select(EvaluateSprayingHour).ToList();
 
             //Calcular el balance hidrico y estado del suelo
-            var soilAndWater = EvaluateSoilAndWaterBalance(lot, upcomingHours, forecast.Daily);
+            var soilAndWater = EvaluateSoilAndWaterBalance(lot, upcomingHours, futureDaily);
 
             //Generar alertas tempranas contextualizadas al cultivo y etapa
             var alerts = GenerateAgroAlerts(lot, upcomingHours, soilAndWater);

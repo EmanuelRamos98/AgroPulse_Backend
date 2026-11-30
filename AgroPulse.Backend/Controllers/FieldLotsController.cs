@@ -12,7 +12,6 @@ namespace AgroPulse.Backend.Controllers
     [Route("api/lots")]
     public class FieldLotsController(IFieldLotService _lotServices, IAgroAnalyticsService _analyticsService) : ControllerBase
     {
-        //Temporal
         private int GetCurrentUserId()
         {
             var userIdClaim = User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -22,7 +21,7 @@ namespace AgroPulse.Backend.Controllers
         [HttpGet]
         public async Task<IActionResult> GetAll()
         {
-            var lots = await _lotServices.GetUserLotsAsync(GetCurrentUserId());
+            var lots = await _analyticsService.GetAllLotsSummaryAsync(GetCurrentUserId());
             if (lots.Count() > 0)
                 return Ok(lots);
 

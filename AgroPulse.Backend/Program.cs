@@ -106,6 +106,8 @@ builder.Services.AddEndpointsApiExplorer();
 
 var app = builder.Build();
 
+app.UseCors("AllowFrontend");
+
 app.UseExceptionHandler();
 
 // Configure the HTTP request pipeline.
@@ -119,7 +121,7 @@ if (!app.Environment.IsDevelopment())
 {
     app.UseHttpsRedirection();
 }
-app.UseCors("AllowFrontend");
+
 
 app.UseAuthentication();
 app.UseAuthorization();

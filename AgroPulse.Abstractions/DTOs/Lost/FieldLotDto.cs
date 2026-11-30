@@ -18,5 +18,9 @@ namespace AgroPulse.Abstractions.DTOs.Lost
         public byte CropStage { get; set; }
         public string CropStageName { get; set; } = string.Empty; 
         public DateOnly? SowingDate { get; set; }
+
+        public string? CurrentSprayingStatus { get; set; }
+        public int ActiveAlertsCount { get; set; }
+        public string? MaxAlertSeverity { get; set; }
     }
 }
