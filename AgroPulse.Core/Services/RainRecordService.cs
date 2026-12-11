@@ -50,8 +50,8 @@ namespace AgroPulse.Core.Services
 
         public async Task<RainRecordDto?> AddManualRainAsync(int lotId, int userId, CreateRainRecordDto dto)
         {
-            if(dto.Millimeters <= 0 || dto.Millimeters > 1000)
-                throw new ArgumentException("Los milímetros registrados deben estar entre 0.1 y 1000 mm.");
+            if(dto.Millimeters < 0 || dto.Millimeters > 1000)
+                throw new ArgumentException("Los milímetros registrados deben estar entre 0 y 1000 mm.");
 
             var lot = await _lotRepository.GetByIdAsync(lotId, userId);
             if (lot is null) return null;

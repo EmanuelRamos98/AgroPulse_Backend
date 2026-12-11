@@ -200,30 +200,99 @@ namespace AgroPulse.Core.Services
                 ? upcomingHours.Take(72).Average(h => h.SoilTemperature6cm)
                 : currentSoilTemp;
 
-            // Cultivos estivales (Soja=1, Maiz=2, Girasol=4) requieren al menos 14-15°C de suelo
-            bool isSummerCrop = lot.CropType is 1 or 2 or 4;
-            double minRequiredTemp = isSummerCrop ? 14.5 : 8.0;
-
-            bool isReady = avgSoilTemp72h >= minRequiredTemp && currentSoilMoisture >= 0.15;
-
-            string advice = isReady
-                ? $"Piso térmico y hídrico adecuado (Prom. 72hs: {avgSoilTemp72h:F1}°C)."
-                : avgSoilTemp72h < minRequiredTemp
-                    ? $"Suelo frío ({avgSoilTemp72h:F1}°C prom.): esperar a superar {minRequiredTemp}°C para evitar fallas de emergencia."
-                    : "Baja humedad superficial en cama de siembra (< 15%).";
-
             double totalRain = daily.Sum(d => d.PrecipitationSum);
             double totalEt0 = daily.Sum(d => d.Evapotranspiration);
+            double netBalance = Math.Round(totalRain - totalEt0);
+
+            bool isOptimal;
+            string advice;
+
+            switch (lot.CropStage)
+            {
+                // 0 = Pre-Siembra, 1 = Siembra -> Cama de siembra (temperatura + humedad)
+                case 0:
+                case 1:
+                    bool isSummerCrop = lot.CropType is 1 or 2 or 4; // Soja, Maíz, Girasol
+                    double minRequiredTemp = isSummerCrop ? 14.5 : 8.0;
+
+                    if (currentSoilMoisture > 0.36)
+                    {
+                        isOptimal = false;
+                        advice = $"Suelo saturado ({Math.Round(currentSoilMoisture * 100)}%): esperar oreo antes de sembrar para evitar compactación.";
+                    }
+                    else if (avgSoilTemp72h < minRequiredTemp)
+                    {
+                        isOptimal = false;
+                        advice = $"Suelo frío ({avgSoilTemp72h:F1}°C prom. 72hs): esperar a superar {minRequiredTemp}°C para evitar fallas de emergencia.";
+                    }
+                    else if (currentSoilMoisture < 0.15)
+                    {
+                        isOptimal = false;
+                        advice = $"Cama de siembra seca ({Math.Round(currentSoilMoisture * 100)}% humedad): evaluar profundidad o esperar lluvia.";
+                    }
+                    else
+                    {
+                        isOptimal = true;
+                        advice = $"Cama de siembra óptima (Temp. prom. 72hs: {avgSoilTemp72h:F1}°C, humedad adecuada).";
+                    }
+                    break;
+                // 2 = Vegetativo, 3 = Floración Crítica, 4 = Llenado de Grano -> Transitabilidad + reserva hídrica
+                case 2:
+                case 3:
+                case 4:
+                    bool isCriticalStage = lot.CropStage is 3 or 4;
+                    if (currentSoilMoisture > 0.38)
+                    {
+                        isOptimal = false;
+                        advice = $"Piso blando por exceso hídrico ({Math.Round(currentSoilMoisture * 100)}%): precaución con ingreso de pulverizadora o fertilizadora.";
+                    }
+                    else if (currentSoilMoisture < 0.15 || netBalance < -15.0)
+                    {
+                        isOptimal = false;
+                        advice = isCriticalStage
+                            ? $"Déficit hídrico en etapa crítica (humedad {Math.Round(currentSoilMoisture * 100)}%, balance {netBalance} mm): alto impacto potencial en rinde."
+                            : $"Reserva hídrica ajustada (humedad {Math.Round(currentSoilMoisture * 100)}%, balance {netBalance} mm): monitorear evolución.";
+                    }
+                    else
+                    {
+                        isOptimal = true;
+                        advice = $"Piso firme para labores terrestres y reserva hídrica adecuada ({Math.Round(currentSoilMoisture * 100)}% humedad).";
+                    }
+                    break;
+                // 5 = Cosecha -> Piso firme para cosechadora y tolvas
+                case 5:
+                    if (currentSoilMoisture > 0.36)
+                    {
+                        isOptimal = false;
+                        advice = $"Piso anegado ({Math.Round(currentSoilMoisture * 100)}% humedad): alto riesgo de huella y encajamiento de cosechadora/tolvas.";
+                    }
+                    else if (currentSoilMoisture > 0.28 || totalRain > 15.0)
+                    {
+                        isOptimal = false;
+                        advice = $"Piso húmedo ({Math.Round(currentSoilMoisture * 100)}%): circular con precaución y tolvas a media carga.";
+                    }
+                    else
+                    {
+                        isOptimal = true;
+                        advice = $"Piso firme y seco ({Math.Round(currentSoilMoisture * 100)}% humedad): condiciones óptimas para trilla y tránsito pesado.";
+                    }
+                    break;
+                
+                default:
+                    isOptimal = true;
+                    advice = $"Temperatura de suelo: {currentSoilTemp:F1}°C | Humedad: {Math.Round(currentSoilMoisture * 100)}%.";
+                    break;
+            }
 
             return new SoilAndWaterBalanceDto
             {
-                CurrentSoilTemp6cm = Math.Round(currentSoilTemp,1),
+                CurrentSoilTemp6cm = Math.Round(currentSoilTemp, 1),
                 CurrentSoilMoisture = Math.Round(currentSoilMoisture * 100),
-                IsSoilReadyForSowing = isReady,
+                IsSoilReadyForSowing = isOptimal,
                 SoilAdvice = advice,
                 Next5DaysRainMm = Math.Round(totalRain, 1),
                 Next5DaysEvapotranspirationMm = Math.Round(totalEt0, 1),
-                NetWaterBalanceMm = Math.Round(totalRain - totalEt0, 1)
+                NetWaterBalanceMm = netBalance
             };
         }
 

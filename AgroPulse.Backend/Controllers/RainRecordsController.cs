@@ -37,9 +37,9 @@ namespace AgroPulse.Backend.Controllers
         }
 
         [HttpDelete("{recordId:int}")]
-        public async Task<IActionResult> DeleteRecord(int lotId, int recordId) 
+        public async Task<IActionResult> DeleteRecord( int recordId, int lotId) 
         { 
-            var deleted = await _rainService.DeleteRainRecordAsync( recordId, GetCurrentUserId(), lotId);
+            var deleted = await _rainService.DeleteRainRecordAsync( recordId, lotId, GetCurrentUserId());
             if (!deleted) return NotFound(new { message = "Registro o lote no encontrado." });
 
             return NoContent();
