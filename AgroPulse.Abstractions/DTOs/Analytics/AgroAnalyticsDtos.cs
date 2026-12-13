@@ -25,6 +25,7 @@ namespace AgroPulse.Abstractions.DTOs.Analytics
     public class AgroAlertDto
     {
         public string Type { get; set; } = string.Empty;     // "HeladaAgronomica", "SueloFrio", "RiesgoCosecha", etc.
+        public string Title {  get; set; } = string.Empty;
         public string Severity { get; set; } = string.Empty; // "Info", "Warning", "Critical"
         public string Message { get; set; } = string.Empty;
         public DateTime? TargetDate { get; set; }

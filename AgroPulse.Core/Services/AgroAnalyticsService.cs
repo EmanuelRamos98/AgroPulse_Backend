@@ -13,6 +13,20 @@ namespace AgroPulse.Core.Services
 {
     public class AgroAnalyticsService(IFieldLotRepository _lotRepository, IWeatherService _weatherService, IRainRecordRepository _rainRepository, IMemoryCache _cache) : IAgroAnalyticsService
     {
+        private async Task<double> GetEffectiveRainLast7DaysAsync(int lotId, DateOnly today)
+        {
+            var records = await _rainRepository.GetByLotIdAsync(lotId);
+            var sevenDaysAgo = today.AddDays(-7);
+
+            decimal total7d = records
+                .Where(r => r.RecordDate >= sevenDaysAgo && r.RecordDate <= today)
+                .GroupBy(r => r.RecordDate)
+                .Select(g => g.OrderByDescending(r => r.Source).First()) // Prioriza Manual (2) sobre Satelital (1)
+                .Sum(r => r.Millimeters);
+
+            return (double)total7d;
+        }
+
         private async Task<AgroForecastDto?> GetCachedForecastAsync(decimal latitude, decimal longitude)
         {
             string cachedKey = $"forecast_{Math.Round(latitude, 2)}_{Math.Round(longitude, 2)}";
@@ -37,33 +51,38 @@ namespace AgroPulse.Core.Services
 
             var today = DateOnly.FromDateTime(DateTime.Today);
             var now = DateTime.Now;
+            var result = new List<FieldLotDto>();
 
-            var summaryTasks = lots.Select(async lot =>
-                {
-                    var forecast = await GetCachedForecastAsync(lot.Latitude, lot.Longitude);
-                    if (forecast is null) return lot;
-
-                    var upcomingHours = forecast.Hourly.Where(h => h.Time >= now.AddHours(-1)).ToList();
-                    var futureDaily = forecast.Daily.Where(d => d.Date >= today).Take(5).ToList();
-                    
-                    var currentHour = upcomingHours.FirstOrDefault();
-                    if (currentHour is not null)
-                    {
-                        lot.CurrentSprayingStatus = EvaluateSprayingHour(currentHour).Status;
-                    }
-
-                    var soilAndWater = EvaluateSoilAndWaterBalance(lot, upcomingHours, futureDaily);
-                    var alerts = GenerateAgroAlerts(lot, upcomingHours, soilAndWater);
-
-                    lot.ActiveAlertsCount = alerts.Count;
-                    lot.MaxAlertSeverity = alerts.Any(a => a.Severity == "Critical")
-                        ? "Critical"
-                        : alerts.Any() ? "Warning" : null;
-
-                    return lot;
+            foreach (var lot in lots) 
+            { 
+                var forecast = await GetCachedForecastAsync(lot.Latitude, lot.Longitude);
+                if (forecast is null)
+                { 
+                    result.Add(lot);
+                    continue;
                 }
-            );
-            return await Task.WhenAll(summaryTasks);
+
+                var upcomingHours = forecast.Hourly.Where(h => h.Time >= now.AddHours(-1)).ToList();
+                var futureDaily = forecast.Daily.Where(d => d.Date >= today).Take(5).ToList();
+
+                var currentHour = upcomingHours.FirstOrDefault();
+                if (currentHour is not null)
+                {
+                    lot.CurrentSprayingStatus = EvaluateSprayingHour(currentHour).Status;
+                }
+
+                double recentRain7d = await GetEffectiveRainLast7DaysAsync(lot.Id, today);
+                var soilAndWater = EvaluateSoilAndWaterBalance(lot, upcomingHours, futureDaily, recentRain7d);
+                var alerts = GenerateAgroAlerts(lot, upcomingHours, soilAndWater, recentRain7d);
+
+                lot.ActiveAlertsCount = alerts.Count;
+                lot.MaxAlertSeverity = alerts.Any(a => a.Severity == "Critical")
+                    ? "Critical"
+                    : alerts.Any() ? "Warning" : null;
+
+                result.Add(lot);
+            }
+            return result;
         }
 
 
@@ -91,17 +110,20 @@ namespace AgroPulse.Core.Services
 
             var now = DateTime.Now;
             var upcomingHours = forecast.Hourly.Where(h => h.Time >= now.AddHours(-1)).ToList();
-            var futureDaily = forecast.Daily.Where(d => d.Date >= today).Take(5).ToList(); 
+            var futureDaily = forecast.Daily.Where(d => d.Date >= today).Take(5).ToList();
             var currentHour = upcomingHours.FirstOrDefault() ?? forecast.Hourly.FirstOrDefault();
 
-            //Calcular ventana de pulverizacion 48 horas
+            // Calcular ventana de pulverización 48 horas
             var sprayingWindow = upcomingHours.Take(48).Select(EvaluateSprayingHour).ToList();
 
-            //Calcular el balance hidrico y estado del suelo
-            var soilAndWater = EvaluateSoilAndWaterBalance(lot, upcomingHours, futureDaily);
+            // Obtener lluvia efectiva de los últimos 7 días (priorizando registros manuales)
+            double recentRain7d = await GetEffectiveRainLast7DaysAsync(lot.Id, today);
 
-            //Generar alertas tempranas contextualizadas al cultivo y etapa
-            var alerts = GenerateAgroAlerts(lot, upcomingHours, soilAndWater);
+            // Calcular el balance hídrico y estado del suelo
+            var soilAndWater = EvaluateSoilAndWaterBalance(lot, upcomingHours, futureDaily, recentRain7d);
+
+            // Generar alertas tempranas contextualizadas al cultivo y etapa
+            var alerts = GenerateAgroAlerts(lot, upcomingHours, soilAndWater, recentRain7d);
 
             return new LotDashboardDto
             {
@@ -189,7 +211,7 @@ namespace AgroPulse.Core.Services
             return Math.Max(0, tempC - wetBulb);
         }
 
-        private static SoilAndWaterBalanceDto EvaluateSoilAndWaterBalance(FieldLotDto lot, List<HourlyWeatherDto> upcomingHours, List<DailyWeatherDto> daily)
+        private static SoilAndWaterBalanceDto EvaluateSoilAndWaterBalance(FieldLotDto lot, List<HourlyWeatherDto> upcomingHours, List<DailyWeatherDto> daily, double effectiveRain7d)
         {
             var current = upcomingHours.FirstOrDefault();
             double currentSoilTemp = current?.SoilTemperature6cm ?? 0;
@@ -202,7 +224,7 @@ namespace AgroPulse.Core.Services
 
             double totalRain = daily.Sum(d => d.PrecipitationSum);
             double totalEt0 = daily.Sum(d => d.Evapotranspiration);
-            double netBalance = Math.Round(totalRain - totalEt0);
+            double netBalance = Math.Round(totalRain - totalEt0, 1);
 
             bool isOptimal;
             string advice;
@@ -225,7 +247,7 @@ namespace AgroPulse.Core.Services
                         isOptimal = false;
                         advice = $"Suelo frío ({avgSoilTemp72h:F1}°C prom. 72hs): esperar a superar {minRequiredTemp}°C para evitar fallas de emergencia.";
                     }
-                    else if (currentSoilMoisture < 0.15)
+                    else if (currentSoilMoisture < 0.15 && effectiveRain7d < 15.0)
                     {
                         isOptimal = false;
                         advice = $"Cama de siembra seca ({Math.Round(currentSoilMoisture * 100)}% humedad): evaluar profundidad o esperar lluvia.";
@@ -241,22 +263,27 @@ namespace AgroPulse.Core.Services
                 case 3:
                 case 4:
                     bool isCriticalStage = lot.CropStage is 3 or 4;
+                    // Solo hay déficit si el pronóstico 5d es negativo/suelo seco Y además llovió poco en los últimos 7 días
+                    bool hasWaterDeficit = (currentSoilMoisture < 0.15 || netBalance < -15.0) && effectiveRain7d < 20.0;
+
                     if (currentSoilMoisture > 0.38)
                     {
                         isOptimal = false;
                         advice = $"Piso blando por exceso hídrico ({Math.Round(currentSoilMoisture * 100)}%): precaución con ingreso de pulverizadora o fertilizadora.";
                     }
-                    else if (currentSoilMoisture < 0.15 || netBalance < -15.0)
+                    else if (hasWaterDeficit)
                     {
                         isOptimal = false;
                         advice = isCriticalStage
-                            ? $"Déficit hídrico en etapa crítica (humedad {Math.Round(currentSoilMoisture * 100)}%, balance {netBalance} mm): alto impacto potencial en rinde."
-                            : $"Reserva hídrica ajustada (humedad {Math.Round(currentSoilMoisture * 100)}%, balance {netBalance} mm): monitorear evolución.";
+                            ? $"Déficit hídrico en etapa crítica (humedad {Math.Round(currentSoilMoisture * 100)}%, balance pronosticado {netBalance} mm): alto impacto potencial en rinde."
+                            : $"Reserva hídrica ajustada (humedad {Math.Round(currentSoilMoisture * 100)}%, balance pronosticado {netBalance} mm): monitorear evolución.";
                     }
                     else
                     {
                         isOptimal = true;
-                        advice = $"Piso firme para labores terrestres y reserva hídrica adecuada ({Math.Round(currentSoilMoisture * 100)}% humedad).";
+                        advice = effectiveRain7d >= 20.0
+                            ? $"Buena recarga hídrica reciente ({effectiveRain7d:F1} mm en 7 días) y piso firme ({Math.Round(currentSoilMoisture * 100)}% humedad)."
+                            : $"Piso firme para labores terrestres y reserva hídrica adecuada ({Math.Round(currentSoilMoisture * 100)}% humedad).";
                     }
                     break;
                 // 5 = Cosecha -> Piso firme para cosechadora y tolvas
@@ -296,42 +323,45 @@ namespace AgroPulse.Core.Services
             };
         }
 
-        private static List<AgroAlertDto> GenerateAgroAlerts(FieldLotDto lot, List<HourlyWeatherDto> upcomingHours, SoilAndWaterBalanceDto soilAndWater)
+        private static List<AgroAlertDto> GenerateAgroAlerts(FieldLotDto lot, List<HourlyWeatherDto> upcomingHours, SoilAndWaterBalanceDto soilAndWater, double effectiveRain7d)
         {
             var alerts = new List<AgroAlertDto>();
 
-            // Alerta de Helada Agronómica (Temp aire <= 3.0°C en próximas 72hs)
+            // 1. Alerta de Helada Agronómica (solo si hay cultivo implantado: CropType != 0 y etapa > Pre-Siembra)
             var frostHour = upcomingHours.Take(72).FirstOrDefault(h => h.Temperature <= 3.0);
-            if (frostHour is not null && lot.CropType != 0) // Si no es Barbecho
+            if (frostHour is not null && lot.CropType != 0 && lot.CropStage > 0) 
             {
                 alerts.Add(new AgroAlertDto
                 {
                     Type = "HeladaAgronomica",
+                    Title = "Riesgo de Helada Agronómica",
                     Severity = frostHour.Temperature <= 1.0 ? "Critical" : "Warning",
-                    Message = $"Riesgo de helada agronómica ({frostHour.Temperature:F1}°C en abrigo) sobre {lot.CropTypeName}.",
+                    Message = $"Se prevén {frostHour.Temperature:F1}°C en abrigo el {frostHour.Time:dd/MM HH:mm} hs sobre {lot.CropTypeName}.",
                     TargetDate = frostHour.Time
                 });
             }
 
-            // Alerta de Suelo Frío si el lote está en Pre-Siembra o Siembra
+            // 2. Alerta de Cama de Siembra (Pre-Siembra o Siembra con suelo frío, seco o saturado)
             if (lot.CropStage is 0 or 1 && !soilAndWater.IsSoilReadyForSowing)
             {
                 alerts.Add(new AgroAlertDto
                 {
                     Type = "SueloFrioSiembra",
+                    Title = "Cama de Siembra No Óptima",
                     Severity = "Warning",
                     Message = soilAndWater.SoilAdvice
                 });
             }
 
-            // Alerta de estrés hídrico en Floración Crítica (Stage = 3)
-            if (lot.CropStage == 3 && soilAndWater.NetWaterBalanceMm < -15.0)
+            // 3. Alerta de Estrés Hídrico en Floración o Llenado de Grano (Stages 3 y 4)
+            if (lot.CropStage is 3 or 4 && soilAndWater.NetWaterBalanceMm < -15.0 && effectiveRain7d < 20.0)
             {
                 alerts.Add(new AgroAlertDto
                 {
                     Type = "EstresHidrico",
+                    Title = "Déficit Hídrico en Etapa Crítica",
                     Severity = "Critical",
-                    Message = $"Déficit hídrico proyectado ({soilAndWater.NetWaterBalanceMm} mm) en etapa crítica de {lot.CropTypeName}."
+                    Message = $"Balance hídrico proyectado de {soilAndWater.NetWaterBalanceMm:F1} mm en {lot.CropStageName} de {lot.CropTypeName}."
                 });
             }
 
@@ -341,8 +371,23 @@ namespace AgroPulse.Core.Services
                 alerts.Add(new AgroAlertDto
                 {
                     Type = "RiesgoCosecha",
+                    Title = "Riesgo de Lluvia en Cosecha",
                     Severity = "Warning",
                     Message = $"Se pronostican {soilAndWater.Next5DaysRainMm} mm en los próximos 5 días con el lote listo para cosechar."
+                });
+            }
+
+            // 5. Alerta de Ráfagas Intensas (vuelco/desgrane en cultivos implantados)
+            var strongWindHour = upcomingHours.Take(72).FirstOrDefault(h => h.WindGusts >= 55);
+            if (strongWindHour is not null && lot.CropType != 0 && lot.CropStage >= 3)
+            {
+                alerts.Add(new AgroAlertDto
+                {
+                    Type = "RafagasIntensas",
+                    Title  = "Riesgo de Vuelco / Desgrane por Viento",
+                    Severity = strongWindHour.WindGusts >= 70 ? "Critical" : "Warning",
+                    Message = $"Ráfagas estimadas de {strongWindHour.WindGusts:F0} km/h el {strongWindHour.Time:dd/MM HH:mm} hs.",
+                    TargetDate = strongWindHour.Time
                 });
             }
 
